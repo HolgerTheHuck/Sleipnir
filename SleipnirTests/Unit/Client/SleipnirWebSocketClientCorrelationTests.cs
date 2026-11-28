@@ -73,13 +73,23 @@ public class SleipnirWebSocketClientCorrelationTests
             var buffer = new byte[8192];
             while (ws.State == WebSocketState.Open)
             {
-                WebSocketReceiveResult r;
-                try { r = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None); }
-                catch { return; }
-                if (r.MessageType == WebSocketMessageType.Close)
-                    return;
+                // Accumulate fragments until EndOfMessage (as the production ReadLoop does) — a
+                // single ReceiveAsync may deliver mid-JSON for frames larger than the buffer.
+                using var message = new MemoryStream();
+                bool endOfMessage;
+                do
+                {
+                    WebSocketReceiveResult r;
+                    try { r = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None); }
+                    catch { return; }
+                    if (r.MessageType == WebSocketMessageType.Close)
+                        return;
+                    message.Write(buffer, 0, r.Count);
+                    endOfMessage = r.EndOfMessage;
+                }
+                while (!endOfMessage);
 
-                var text = Encoding.UTF8.GetString(buffer, 0, r.Count);
+                var text = Encoding.UTF8.GetString(message.ToArray());
                 string? batchFirstId;
                 var responses = ParseAndBuildResponses(text, out batchFirstId);
                 var respJson = batchFirstId != null
@@ -162,8 +172,11 @@ public class SleipnirWebSocketClientCorrelationTests
         await using var client = new SleipnirWebSocketClient(server.BaseUrl,
             callTimeout: TimeSpan.FromSeconds(5));
 
-        // Pre-fix: the shared id "Projects.ListProjects" keyed one _pendingRequests entry — call
-        // a hung until timeout (SleipnirException here), call b resolved with a's echo.
+        // Fix rule: readable ids are KEPT whenever free; only an id a pending request already
+        // holds gets a "#n" suffix. One twin keeps "Projects.ListProjects", the concurrent twin
+        // sends "Projects.ListProjects#1" — both correlatable, and fetch-by-name
+        // (SleipnirMultiCallResponse.Get<T>("Projects.ListProjects")) keeps working for the
+        // in-flight request that owns the bare builder default.
         var taskA = client.Call(BuilderDefaultRequest());
         var taskB = client.Call(BuilderDefaultRequest());
         var responses = await Task.WhenAll(taskA, taskB);
@@ -171,11 +184,13 @@ public class SleipnirWebSocketClientCorrelationTests
         responses.Should().NotContainNulls("both calls must complete");
         // Unique data values ("call-N") prove each caller received its own echo — not the twin's.
         responses[0]!.Data!.Value.GetString().Should().NotBe(responses[1]!.Data!.Value.GetString());
-        // The wire ids (mutated in place by the client) were replaced by unique ones before send.
-        responses[0]!.Id!.Should().NotBe("Projects.ListProjects",
-            "the builder default id must be replaced by a unique correlation id");
-        responses[0]!.Id!.Should().StartWith("ws-"); // the C# NextId() shape
-        responses[1]!.Id!.Should().NotBe(responses[0]!.Id);
+        // Completion order is nondeterministic — assert the wire-id rule as a set.
+        new[] { responses[0]!.Id, responses[1]!.Id }
+            .Where(id => id == "Projects.ListProjects").Should().HaveCount(1,
+                "the id is kept readable whenever no pending request holds it");
+        new[] { responses[0]!.Id, responses[1]!.Id }
+            .Where(id => id == "Projects.ListProjects#1").Should().HaveCount(1,
+                "the in-flight twin's id is suffixed, not replaced by a GUID");
     }
 
     [Fact]
@@ -217,12 +232,85 @@ public class SleipnirWebSocketClientCorrelationTests
         var batches = await Task.WhenAll(t1, t2);
 
         batches.Should().NotContainNulls("both batches must complete");
-        batches[0]!.First()!.Id.Should().NotBe(batches[1]!.First()!.Id);
+        // Exactly one in-flight batch keeps the bare builder default ("list-projects#"-style id is
+        // only allocated when a pending request holds it); the concurrent one gets "#1".
+        var firstIds = new[] { batches[0]!.First()!.Id, batches[1]!.First()!.Id };
+        firstIds.Where(id => id == "Projects.ListProjects").Should().HaveCount(1,
+            "the first allocation keeps the readable id (the Get<T>(name) key)");
+        firstIds.Where(id => id == "Projects.ListProjects#1").Should().HaveCount(1,
+            "the concurrent batch's first member gets a readable #1 suffix");
         // The responses' ids tie each batch to its own echo set — unique data values prove no
         // cross-talk (batch a resolving with batch b's array would show the twin's ids).
         var ids1 = batches[0]!.Select(r => r!.Id).ToList();
         var ids2 = batches[1]!.Select(r => r!.Id).ToList();
         ids1.Intersect(ids2).Should().BeEmpty("every echoed request id is unique per connection");
+    }
+
+    [Fact]
+    public async Task NonConcurrentBatch_KeepsBuilderDefaultIds_SoFetchByNameKeepsWorking()
+    {
+        await using var server = new CorrelationWsServer();
+        server.Start();
+        await using var client = new SleipnirWebSocketClient(server.BaseUrl,
+            callTimeout: TimeSpan.FromSeconds(5));
+
+        // The generated-client sample flow (Sleipnir.Samples.GeneratedClient/Program.cs): a batch
+        // whose members carry the readable builder-default ids of DISTINCT methods, fetched by
+        // name through SleipnirMultiCallResponse.Get<T>("Controller.Method"). The wire ids must
+        // survive a non-concurrent WS batch unchanged.
+        var order = new SleipnirRequest { Controller = "Order", Method = "GetById", Params = JsonNode.Parse("[]"), Id = "Order.GetById" };
+        var customer = new SleipnirRequest { Controller = "Customer", Method = "GetById", Params = JsonNode.Parse("[]"), Id = "Customer.GetById" };
+        var address = new SleipnirRequest { Controller = "Address", Method = "GetById", Params = JsonNode.Parse("[]"), Id = "Address.GetById" };
+
+        var responses = await client.Call(new SleipnirMultiRequest
+        {
+            Requests = new List<SleipnirRequest> { order, customer, address },
+        });
+
+        responses.Should().NotContainNulls();
+        // The readable ids are intact (in request order, which the echo preserves) — the exact
+        // keys Get<T>/<GetError> fetch by.
+        order.Id.Should().Be("Order.GetById", "an unambiguous id survives the send untouched");
+        customer.Id.Should().Be("Customer.GetById");
+        address.Id.Should().Be("Address.GetById");
+
+        var mcr = new SleipnirMultiCallResponse { Responses = responses!.ToList() };
+        // The server's echo assigns "call-1/2/3" in request order — fetch by name and by position
+        // must both work (T=string: data is a plain JSON string).
+        mcr.Get<string>("Order.GetById").Should().Be("call-1");
+        mcr.Get<string>("Customer.GetById").Should().Be("call-2");
+        mcr.GetAt<string>(2).Should().Be("call-3");
+        mcr.Get<string>("Nothing.GetById").Should().BeNull("an unknown name has no member");
+        mcr.GetAt<string>(99).Should().BeNull("an out-of-range index has no member");
+    }
+
+    [Fact]
+    public async Task GetAt_DistinguishesTwoMembersSharingAnId()
+    {
+        await using var server = new CorrelationWsServer();
+        server.Start();
+        await using var client = new SleipnirWebSocketClient(server.BaseUrl,
+            callTimeout: TimeSpan.FromSeconds(5));
+
+        // Two calls to the SAME method without .Named(...) share the builder-default id — Get<T>
+        // by name can only ever return one of them; GetAt<T> by position distinguishes them.
+        // (Within ONE batch only the FIRST member's id registers as the pending key, so the
+        // second member's identical readable id still passes the free check: both are sent
+        // unchanged, the server echoes the same name for both.)
+        var responses = (await client.Call(new SleipnirMultiRequest
+        {
+            Requests = new List<SleipnirRequest> { BuilderDefaultRequest(), BuilderDefaultRequest() },
+        }))!.ToList();
+
+        responses.Should().NotContainNulls();
+        responses[0]!.Id!.Should().Be("Projects.ListProjects");
+        responses[1]!.Id!.Should().Be("Projects.ListProjects", "same name for both members");
+
+        var mcr = new SleipnirMultiCallResponse { Responses = responses };
+        mcr.GetAt<string>(0).Should().NotBeNull();
+        mcr.GetAt<string>(1).Should().NotBeNull();
+        // Distinct echo values ("call-N") — position, not name, tells them apart.
+        mcr.GetAt<string>(0).Should().NotBe(mcr.GetAt<string>(1));
     }
 
     [Fact]

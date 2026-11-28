@@ -446,9 +446,8 @@ export class SleipnirWebSocketClient {
    *
    * The request is built via {@link SleipnirCall} (`SleipnirCall.init(c,m).with({...})`);
    * `subscribe` sets `kind:"subscribe"` and (if missing or the builder default) a unique `id`. On
-   * auto-reconnect the
-   * client automatically re-subscribes with the same request (a new `subscriptionId`,
-   * the same `handlers`).
+   * auto-reconnect the client automatically re-subscribes with the same request (a new
+   * `subscriptionId`, the same `handlers`).
    *
    * `opts.signal`: aborting it before the subscribe response rejects with `CancelledError`;
    * aborting it afterwards **unsubscribes** (same as `handle.unsubscribe()`), also across

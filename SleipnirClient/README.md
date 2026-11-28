@@ -338,11 +338,13 @@ The WebSocket client additionally links its `callTimeout` with the caller's toke
   uploads.
 - **`byte[]` parameters bind first-match-only.** A method with more than one
   `byte[]` parameter receives `binaryData` in only the first.
-- **Batch `id` collisions (explicit ids only).** Auto-filled request ids are unique
-  per connection (`NextId()`), so concurrent identical batches do not collide. Only
-  caller-chosen explicit `id`s must stay unique per connection: two concurrent batches
-  sharing an explicit first `id` still correlate wrong (JSON-RPC semantics: the id is
-  the caller's correlation handle).
+- **Request-id uniqueness on WebSocket.** Readable request ids — including the builder default
+  `Controller.Method` — are kept whenever no pending request on the connection holds them, so
+  `SleipnirMultiCallResponse.Get<T>("Controller.Method")` fetch-by-name keeps working. An id an
+  in-flight twin already holds gets a `#n` suffix (`Order.GetById#1`): unique, but its bare name
+  belongs to the in-flight request. Id-less requests get a unique `NextId()`. Residual caveat:
+  two batch members sharing an id are indistinguishable by name — fetch the second by position
+  (`GetAt<T>(index)` / `GetErrorAt(index)`); with `.Named(...)` they get distinct names.
 - **WebSocket auth has no ctor convenience.** Inject a pre-configured
   `ClientWebSocket` (or `socketFactory`) with the header set.
 - **`IAsyncEnumerable<T>` call results are materialized.** A method returning

@@ -37,6 +37,15 @@ public class SleipnirWebSocketClientCorrelationTests
 
         public string BaseUrl { get; private set; } = "";
 
+        /// <summary>
+        /// How many echoed requests to hold back until the n-th arrives. The echo is otherwise
+        /// instantaneous — on a fast CI run, call A completes its whole round-trip before call B
+        /// allocates its id, so the twins are never in flight together and the concurrency rule
+        /// never fires (correct behavior, flaky assertion). Holding the echoes forces both requests
+        /// into the real in-flight overlap this suite tests.
+        /// </summary>
+        public int RequestsToHold = 1;
+
         public void Start()
         {
             // Reserve a free port (Kestrel does not resolve port 0 the way HttpListener does).
@@ -71,6 +80,8 @@ public class SleipnirWebSocketClientCorrelationTests
         private async Task EchoLoopAsync(WebSocket ws)
         {
             var buffer = new byte[8192];
+            var seen = 0;
+            var held = new List<(string Json, string? BatchFirstId)>();
             while (ws.State == WebSocketState.Open)
             {
                 // Accumulate fragments until EndOfMessage (as the production ReadLoop does) — a
@@ -95,10 +106,29 @@ public class SleipnirWebSocketClientCorrelationTests
                 var respJson = batchFirstId != null
                     ? JsonSerializer.Serialize(responses)
                     : JsonSerializer.Serialize(responses[0]);
-                var bytes = Encoding.UTF8.GetBytes(respJson);
-                try { await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None); }
+                seen++;
+                if (seen < RequestsToHold)
+                {
+                    // Hold the echo until the n-th request arrived (in-flight overlap).
+                    held.Add((respJson, batchFirstId));
+                    continue;
+                }
+                try
+                {
+                    // Release the held echoes first (wire order = request order), then this one.
+                    foreach (var (json, _) in held)
+                        await SendTextAsync(ws, json);
+                    held.Clear();
+                    await SendTextAsync(ws, respJson);
+                }
                 catch { return; }
             }
+        }
+
+        private static async Task SendTextAsync(WebSocket ws, string json)
+        {
+            var bytes = Encoding.UTF8.GetBytes(json);
+            await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
         }
 
         private List<Dictionary<string, object?>> ParseAndBuildResponses(string json, out string? batchFirstId)
@@ -176,7 +206,10 @@ public class SleipnirWebSocketClientCorrelationTests
         // holds gets a "#n" suffix. One twin keeps "Projects.ListProjects", the concurrent twin
         // sends "Projects.ListProjects#1" — both correlatable, and fetch-by-name
         // (SleipnirMultiCallResponse.Get<T>("Projects.ListProjects")) keeps working for the
-        // in-flight request that owns the bare builder default.
+        // in-flight request that owns the bare builder default. Hold both echoes: an instantaneous
+        // echo lets call A complete before call B allocates its id (both readable, correctly)
+        // — a fast CI run then never sees the overlap this test is about.
+        server.RequestsToHold = 2;
         var taskA = client.Call(BuilderDefaultRequest());
         var taskB = client.Call(BuilderDefaultRequest());
         var responses = await Task.WhenAll(taskA, taskB);
@@ -203,6 +236,8 @@ public class SleipnirWebSocketClientCorrelationTests
 
         var taskA = client.Call(NoIdRequest());
         var taskB = client.Call(NoIdRequest());
+        // Hold both echoes so the twins are truly in flight together (see the builder-default note).
+        server.RequestsToHold = 2;
         var responses = await Task.WhenAll(taskA, taskB);
 
         responses.Should().NotContainNulls("both calls must complete");
@@ -220,7 +255,9 @@ public class SleipnirWebSocketClientCorrelationTests
             callTimeout: TimeSpan.FromSeconds(5));
 
         // The batch correlates via the FIRST member's id — two identical batches with builder
-        // default / no ids must not share that key.
+        // default / no ids must not share that key. Hold both echoes (in-flight overlap — see
+        // the builder-default note).
+        server.RequestsToHold = 2;
         var t1 = client.Call(new SleipnirMultiRequest
         {
             Requests = new List<SleipnirRequest> { BuilderDefaultRequest(), NoIdRequest() },

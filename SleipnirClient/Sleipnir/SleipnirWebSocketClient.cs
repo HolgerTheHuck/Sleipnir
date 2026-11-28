@@ -206,9 +206,12 @@ public class SleipnirWebSocketClient : SleipnirClientBase, ISleipnirClient, IAsy
         if (request == null)
             return null;
 
-        // Note: requests that arrive without an id are assigned one in place (caller-owned
-        // mutation) before serialization, so the server-echoed id can be correlated back to
-        // the pending call — see SendAndAwaitResponseAsync (R3).
+        // Id assignment before serialization (caller-owned mutation, documented on Call) — see
+        // PrepareAndRegister: id-less requests get a unique NextId(); a supplied id — including
+        // the SleipnirCall builder default "Controller.Method" — is KEPT verbatim when free and
+        // suffixed ("...#1") only when a pending request on this connection already holds it.
+        // Expecting the echoed response ids to equal the builder default is wrong whenever two
+        // identical requests are in flight at once.
 
         await EnsureConnectedAsync(ct);
         return await SendAndAwaitResponseAsync<List<SleipnirResponse?>>(request, ct);
@@ -255,41 +258,82 @@ public class SleipnirWebSocketClient : SleipnirClientBase, ISleipnirClient, IAsy
         return $"ws-{n}-{Guid.NewGuid():N}";
     }
 
+    /// <summary>
+    /// Gate making the pending-check + registration of a wire-correlation id atomic. Without it,
+    /// two concurrent identical calls could both observe a free id and then overwrite each other
+    /// in <see cref="_pendingRequests"/> (the exact collision this client guards against since the
+    /// request-id fix).
+    /// </summary>
+    private readonly object _idAllocationGate = new();
+
+    /// <summary>
+    /// Resolves the wire-correlation id for one request. Id-less requests get a unique
+    /// <see cref="NextId"/> (GUID — colision-free by construction). An id the caller supplied —
+    /// including the <see cref="SleipnirCall"/> builder default "{controller}.{method}" — is kept
+    /// verbatim whenever no pending request on this connection holds it, so fetch-by-name
+    /// (<see cref="SleipnirMultiCallResponse.Get{T}(string)"/>) keeps working for WS-routed
+    /// batches. If a pending request already holds the id (concurrent identical calls / batches),
+    /// a "#n" suffix is appended ("Order.GetById#1"): unique again, but its bare name is owned by
+    /// the in-flight twin. Caller-chosen ids are never silently replaced by a GUID.
+    /// </summary>
+    private string NextFreeCorrelationId(string? requestedId)
+    {
+        if (string.IsNullOrEmpty(requestedId))
+            return NextId();
+        if (!_pendingRequests.ContainsKey(requestedId))
+            return requestedId;
+        for (var n = 1; ; n++)
+        {
+            var candidate = $"{requestedId}#{n}";
+            if (!_pendingRequests.ContainsKey(candidate))
+                return candidate;
+        }
+    }
+
+    /// <summary>
+    /// Assigns wire-correlation ids before send — under <see cref="_idAllocationGate"/>, with the
+    /// pending registration inside the same critical section, so the check-then-register is atomic.
+    /// The server echoes per-request ids; a batch response array is correlated by the FIRST
+    /// element's id (see ParseMessage), so that is the id registered as a pending key.
+    /// Note: this mutates the caller-owned request objects — acceptable, documented on Call.
+    /// </summary>
+    private string PrepareAndRegister(object payload, ITcsHolder holder)
+    {
+        lock (_idAllocationGate)
+        {
+            string requestId;
+            if (payload is SleipnirRequest hr)
+            {
+                requestId = NextFreeCorrelationId(hr.Id);
+                hr.Id = requestId;
+            }
+            else if (payload is SleipnirMultiRequest mr)
+            {
+                // R3: a SleipnirMultiRequest without ids hung forever — NextId() was generated but
+                // never written into any request, so the server echoed "" and the strict
+                // dispatcher dropped the response (with callTimeout=null → infinite wait). Every
+                // id-less member gets an id before serializing; taken readable ids get suffixed.
+                if (mr.Requests != null)
+                {
+                    foreach (var r in mr.Requests)
+                        r.Id = NextFreeCorrelationId(r.Id);
+                }
+                requestId = mr.Requests?.FirstOrDefault()?.Id ?? NextId();
+            }
+            else
+            {
+                requestId = NextId();
+            }
+
+            _pendingRequests[requestId] = holder;
+            return requestId;
+        }
+    }
+
     private async Task<T?> SendAndAwaitResponseAsync<T>(object payload, CancellationToken ct)
     {
-        // Assign a unique ID to the request for correlation
-        string requestId;
-        if (payload is SleipnirRequest hr)
-        {
-            requestId = string.IsNullOrEmpty(hr.Id) ? NextId() : hr.Id;
-            hr.Id = requestId;
-        }
-        else if (payload is SleipnirMultiRequest mr)
-        {
-            // R3: a SleipnirMultiRequest without ids hung forever — NextId() was generated but
-            // never written into any request, so the server echoed "" and the strict
-            // dispatcher dropped the response (with callTimeout=null → infinite wait). Mirror
-            // the REST client: assign an id to every request that lacks one before serializing.
-            // The server echoes per-request ids; the batch response array is correlated by the
-            // first element's id (see ParseMessage), which now matches the stored requestId.
-            // Note: this mutates the caller-owned request objects — acceptable, documented on Call.
-            if (mr.Requests != null)
-            {
-                foreach (var r in mr.Requests)
-                {
-                    if (string.IsNullOrEmpty(r.Id))
-                        r.Id = NextId();
-                }
-            }
-            requestId = mr.Requests?.FirstOrDefault()?.Id ?? NextId();
-        }
-        else
-        {
-            requestId = NextId();
-        }
-
         var holder = new TcsHolder<T>();
-        _pendingRequests[requestId] = holder;
+        var requestId = PrepareAndRegister(payload, holder);
 
         // Call timeout: a linked CTS that cancels both the send and the wait.
         CancellationTokenSource? timeoutCts = null;

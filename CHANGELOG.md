@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.2] — 2026-11-28
+
+### Fixed
+
+- **WebSocket request-id collision on concurrent identical calls (TS + C# clients)** — the library
+  default request id `Controller.Method` (what `SleipnirCall.ToRequest()` / `buildSingle` emit when
+  no id is chosen) was identical for every call to the same method. Over the WebSocket transport,
+  two concurrent identical calls, batches or subscribes therefore shared one pending-correlation
+  key: the second write dropped the first, so the first caller waited until the call timeout while
+  the second received the first's answer and the second response frame was discarded
+  ("no matching pending request … Dropping"). The TS client now replaces a missing id **or** the
+  library default with a unique id per connection (`Controller.Method#n` via a per-client counter,
+  for calls, batch members and subscribes). The C# WS client allocates ids under a lock with the
+  pending registration in the same critical section: an id supplied by the caller — including the
+  builder default — is **kept verbatim whenever no pending request holds it** (fetch-by-name via
+  `SleipnirMultiCallResponse.Get<T>` keeps working for WS-routed batches), and only an id an
+  in-flight twin already holds gets a `#n` suffix; id-less requests get `NextId()`. The SignalR TS
+  client (which had the same default but no id-keyed pending map — SignalR correlates invokes and
+  streams itself) also emits unique ids now. No wire-contract change: the server echoes the
+  request id verbatim. Regression tests on both sides (vitest: calls, builder default, batches,
+  subscribes; xUnit: `SleipnirWebSocketClientCorrelationTests` against an in-process Kestrel echo
+  server).
+- **`SleipnirMultiCallResponse.GetAt<T>(index)` / `GetErrorAt(index)` (C#)** — unambiguous
+  positional fetches for the one shape `Get<T>(name)` cannot resolve: two batch members sharing a
+  request id (two calls to the same method without `.Named(...)`). `Get<T>`/`GetError` keep their
+  by-name behavior (first match) and their doc now states that constraint. Response order tracks
+  request order in all execution modes, so the index is the request position.
+
 ## [1.10.1] — 2026-11-26
 
 Both channels — NuGet lockstep and npm (`sleipnir-client`, `sleipnir-codegen`) at 1.10.1. The npm

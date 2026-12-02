@@ -165,6 +165,24 @@ namespace SleipnirCore.Services
         public int MaximumBatchSize { get; set; }
 
         /// <summary>
+        /// TS-206 (WebSocket principal revalidation, opt-in): hook that re-checks the
+        /// principal before a WebSocket message is dispatched (return <c>null</c> =
+        /// revoked → 401 frame + close; return of a principal replaces
+        /// <c>HttpContext.User</c>). <c>null</c> = off. Set from
+        /// <c>SleipnirOptions.RevalidatePrincipal</c> via <c>AddSleipnir</c>; read by the
+        /// WebSocket middleware. See <c>SECURITY.md</c>.
+        /// </summary>
+        public Func<HttpContext, Task<System.Security.Claims.ClaimsPrincipal?>>? RevalidatePrincipal { get; set; }
+
+        /// <summary>
+        /// Interval for the principal revalidation (null/≤ 0 = before every message;
+        /// the start point is the handshake). Set from
+        /// <c>SleipnirOptions.PrincipalRevalidationInterval</c> via <c>AddSleipnir</c>.
+        /// See <c>SECURITY.md</c>.
+        /// </summary>
+        public TimeSpan? PrincipalRevalidationInterval { get; set; }
+
+        /// <summary>
         /// Maximale Länge eines client-kontrollierten dependencyMapping-JsonPath
         /// (Default 256, 0 = unbegrenzt). Wird an DependencyResolver.ExtractValue
         /// durchgereicht; ein zu langer Pfad wird vor der Evaluation verworfen.

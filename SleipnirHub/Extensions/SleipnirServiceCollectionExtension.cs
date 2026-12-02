@@ -187,6 +187,10 @@ namespace SleipnirHub.Extensions
                 // MaximumBatchSize = fan-out DoS cap; JsonPath limits = client-path DoS cap.
                 invoker.RequireAuthentication = options.RequireAuthentication;
                 invoker.MaximumBatchSize = options.MaximumBatchSize;
+                // TS-206: opt-in WebSocket principal revalidation — a revoked token or a
+                // downgraded role takes effect on the next message instead of at reconnect.
+                invoker.RevalidatePrincipal = options.RevalidatePrincipal;
+                invoker.PrincipalRevalidationInterval = options.PrincipalRevalidationInterval;
                 invoker.MaxDependencyPathLength = options.MaxDependencyPathLength;
                 invoker.AllowRecursiveDescent = options.AllowRecursiveDescent;
 

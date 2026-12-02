@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Net.WebSockets;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -144,6 +146,19 @@ public class SleipnirWebSocketMiddleware
     {
         // Phase 3: per-connection subscription manager for events.
         var subscriptions = new SleipnirSubscriptionManager(webSocket, _sleipnirCore, _connectionRegistry, _subscriptionStore, _jsonOptions, _logger);
+        // TS-206: per-connection revalidation state. Starts at "now" (monotonic — the
+        // handshake just authenticated; re-evaluating within the first interval window
+        // would be redundant work). A wall-clock-based start would let a backward
+        // clock step suppress all later checks.
+        var guard = new PrincipalGuard();
+
+        // TS-206 (code-review finding 1): revalidation must not depend on inbound
+        // traffic. An idle-but-subscribed connection under the receive-loop-only check
+        // would keep streaming events past a revocation indefinitely (per-message
+        // mode) or up to the interval past it. The idle run re-checks the principal
+        // without any inbound message and closes the connection on revocation.
+        using var revalidationCts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        var revalidationLoop = StartIdleRevalidationLoopAsync(context, subscriptions, guard, revalidationCts.Token);
         try
         {
             var buffer = new byte[1024 * 4];
@@ -185,15 +200,269 @@ public class SleipnirWebSocketMiddleware
                 if (string.IsNullOrWhiteSpace(message))
                     continue;
 
+                // TS-206 (principal revalidation): re-check the handshake principal before
+                // the message is dispatched. Null hook (default) is a no-op; a revoked
+                // principal or a failing hook closes the connection (fail-closed).
+                if (_sleipnirCore.RevalidatePrincipal is not null)
+                {
+                    // Code-review finding 2: the message is fully received before the
+                    // revalidation runs, so extract its correlation id up-front and echo it
+                    // on a terminal 401/500 frame — the bundled C#/TS clients resolve frames
+                    // by id and would otherwise drop an uncorrelated revocation notice and
+                    // surface only the generic connection-closed error. Cost: one extra
+                    // small parse per message, only when the hook is set.
+                    try
+                    {
+                        using var probe = JsonDocument.Parse(message);
+                        guard.LastMessageId = ExtractCorrelationId(probe.RootElement);
+                    }
+                    catch (JsonException)
+                    {
+                        // Malformed message — a terminal frame for it stays uncorrelated
+                        // (not avoidable: there is no reliable id to echo).
+                    }
+
+                    if (!await RevalidatePrincipalAsync(context, subscriptions, guard))
+                        return;
+                }
+
                 await ProcessMessageAsync(context, webSocket, message, subscriptions);
             }
         }
         finally
         {
+            // Stop the idle revalidation loop before the cleanup — it must not run the
+            // hook against a disposed subscription manager.
+            revalidationCts.Cancel();
+            if (revalidationLoop is not null)
+            {
+                try { await revalidationLoop; }
+                catch { /* the loop observes the cancel; anything else is logged inside it */ }
+            }
+
             // Auto-cleanup: dispose all subscriptions on disconnect.
             await subscriptions.DisposeAsync();
             _connectionRegistry.DecConnection();
         }
+    }
+
+    /// <summary>
+    /// Message sent in the 401 error frame when the revalidation hook revoked the
+    /// principal (return <c>null</c>).
+    /// </summary>
+    private const string PrincipalRevokedMessage = "The session principal is no longer valid.";
+
+    /// <summary>
+    /// Message sent in the 500 error frame when the revalidation hook itself threw
+    /// (fail-closed — the connection must not continue on a principal of unknown validity).
+    /// </summary>
+    private const string PrincipalRevalidationFailedMessage = "Principal revalidation failed.";
+
+    /// <summary>
+    /// TS-206 (opt-in principal revalidation): a WebSocket connection is authenticated
+    /// once at the handshake — the host's authentication middleware does not run again
+    /// during the connection, so a token revoked, a session deleted, or an admin role
+    /// downgraded afterwards would keep its rights until the client reconnects. With
+    /// <see cref="ISleipnirCore.RevalidatePrincipal"/> set, this hook re-checks the
+    /// principal before every dispatched message (or — when
+    /// <see cref="ISleipnirCore.PrincipalRevalidationInterval"/> is set — only on the
+    /// first check after the interval has elapsed since the last run or the handshake),
+    /// plus on the idle-revalidation timer (<see cref="StartIdleRevalidationLoopAsync"/>).
+    /// Contract:
+    /// <list type="bullet"><item><c>null</c> → revoked: a 401 error frame (echoing the
+    /// last inbound correlation id when a message was received — see the
+    /// <see cref="PrincipalGuard.LastMessageId"/> rationale) plus a close with
+    /// <see cref="WebSocketCloseStatus.PolicyViolation"/>.</item>
+    /// <item>a principal → replaces <c>HttpContext.User</c> for the rest of the
+    /// connection (a downgraded role takes effect on the next message).</item>
+    /// <item>an exception in user code → fail-closed: 500 error frame + close.</item></list>
+    /// Runs between messages on the receive loop and on the idle timer, so it can run
+    /// concurrently with a dispatch of the other site: the <c>context.User</c> swap is
+    /// an atomic reference replacement (a concurrently dispatching call binds against
+    /// either the old or the new principal), and the terminal close is single-shot via
+    /// the <see cref="PrincipalGuard.TerminalGate"/>. The old receive-loop-only
+    /// scheduling was code-review finding 1: an idle connection never revalidated.
+    /// <c>SleipnirCore</c> reads the fresh <c>context.User</c>, so calls, subscribes,
+    /// resubscribes and batch requests all bind against the revalidated principal.
+    /// Default (hook unset) is a no-op — the 1.1.x handshake-only behavior. See
+    /// <c>SECURITY.md</c>.
+    /// </summary>
+    private async Task<bool> RevalidatePrincipalAsync(
+        HttpContext context,
+        SleipnirSubscriptionManager subscriptions,
+        PrincipalGuard guard)
+    {
+        var revalidate = _sleipnirCore.RevalidatePrincipal;
+        if (revalidate == null) return true;
+
+        // A terminal close already issued by the other caller — do not re-run the hook.
+        if (guard.TerminalStarted) return false;
+
+        // Interval mode: only re-run when the interval has elapsed since the last run
+        // (or since the handshake). Measured monotonically (Stopwatch — finding 5): a
+        // backward wall-clock step would make an elapsed computation negative and
+        // suppress every later check, stretching the effective revocation window far
+        // past the configured interval. null/≤ 0 → per-message mode (run every message).
+        if (_sleipnirCore.PrincipalRevalidationInterval is { } interval
+            && interval > TimeSpan.Zero
+            && Stopwatch.GetElapsedTime(guard.LastRevalidated) < interval)
+            return true;
+
+        ClaimsPrincipal? replacement;
+        try
+        {
+            replacement = await revalidate(context);
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex,
+                "Principal revalidation threw — closing WebSocket connection {ConnectionId} (fail-closed).",
+                context.Connection.Id);
+            await CloseOnPrincipalAsync(guard, subscriptions, context, 500, PrincipalRevalidationFailedMessage);
+            return false;
+        }
+
+        if (replacement == null)
+        {
+            _logger?.LogInformation(
+                "Principal revalidation revoked the connection {ConnectionId} — closing.",
+                context.Connection.Id);
+            await CloseOnPrincipalAsync(guard, subscriptions, context, 401, PrincipalRevokedMessage);
+            return false;
+        }
+
+        context.User = replacement;
+        guard.LastRevalidated = Stopwatch.GetTimestamp();
+        return true;
+    }
+
+    /// <summary>
+    /// Single-shot terminal close sequence (TS-206): terminal error frame + flush +
+    /// close, triggered by either the receive loop (per-message/interval check) or the
+    /// idle revalidation timer. The first caller wins — the gate makes the second a
+    /// no-op, so the two loops cannot interleave two error frames or two close attempts
+    /// on the shared socket. The error frame echoes the last inbound correlation id
+    /// (<see cref="PrincipalGuard.LastMessageId"/>, usually <c>null</c> on the idle
+    /// path where no message is pending).
+    /// </summary>
+    private async Task CloseOnPrincipalAsync(
+        PrincipalGuard guard,
+        SleipnirSubscriptionManager subscriptions,
+        HttpContext context,
+        int code,
+        string message)
+    {
+        lock (guard.TerminalGate)
+        {
+            if (guard.TerminalStarted) return;
+            guard.TerminalStarted = true;
+        }
+        // Code-review finding 6: the terminal frame must not ride the droppable event send
+        // queue — under a saturated queue (BoundedChannelFullMode.DropOldest), concurrent
+        // event pumps can evict it between enqueue and TryComplete. FlushAndCloseAsync
+        // carries it in the send loop's reserved post-drain state: the loop drains the
+        // frames already queued, then sends the terminal frame directly, then closes —
+        // no event frame can follow it (post-complete pump writes fail with
+        // ChannelClosedException).
+        var terminalFrame = JsonSerializer.Serialize(BuildErrorFrame(code, message, guard.LastMessageId), _jsonOptions);
+        await subscriptions.FlushAndCloseAsync(terminalFrame, WebSocketCloseStatus.PolicyViolation, message, context.RequestAborted);
+    }
+
+    /// <summary>
+    /// TS-206 per-connection revalidation state, shared by the receive loop and the
+    /// idle-revalidation timer loop (the middleware is a long-lived singleton — no
+    /// instance fields may carry per-connection state). <see cref="LastRevalidated"/> is
+    /// a monotonic <see cref="Stopwatch"/> timestamp, never a wall-clock value (code
+    /// review finding 5: a backward system-clock step would make
+    /// <c>UtcNow - last</c> negative and suppress every later check, stretching the
+    /// effective revocation window far past the configured interval). The two sites may
+    /// run concurrently, so a <see cref="LastRevalidated"/> overwrite from the other site
+    /// is allowed to race benignly — both writers only ever advance a successful
+    /// revalidation or keep the previous value.
+    /// </summary>
+    private sealed class PrincipalGuard
+    {
+        /// <summary>
+        /// Monotonic timestamp (<see cref="Stopwatch.GetTimestamp"/>) of the last
+        /// successful revalidation — of the handshake when no check has run yet.
+        /// </summary>
+        public long LastRevalidated = Stopwatch.GetTimestamp();
+
+        /// <summary>
+        /// Correlation id of the most recently received inbound message (code review
+        /// finding 2), echoed on a terminal 401/500 revocation frame so the bundled
+        /// clients' id-based dispatch resolves it instead of dropping the frame and
+        /// surfacing only the generic connection-closed error. <c>null</c> while idle
+        /// (no inbound message to echo) or when the last message was malformed.
+        /// </summary>
+        public volatile string? LastMessageId;
+
+        /// <summary>
+        /// Single-shot gate for the terminal close sequence — the second caller
+        /// (<see cref="CloseOnPrincipalAsync"/>) is a no-op.
+        /// </summary>
+        public readonly object TerminalGate = new();
+
+        /// <summary>Set under <see cref="TerminalGate"/> when the terminal close began.</summary>
+        public bool TerminalStarted;
+    }
+
+    /// <summary>
+    /// Idle-revalidation scan period for per-message mode (hook set, no interval
+    /// configured). The receive loop alone revalidates only between messages, so a
+    /// subscribed-but-idle connection would survive a revocation forever (code review
+    /// finding 1); this scan bounds the idle gap at the cost of at most one hook
+    /// invocation per period per idle connection. Interval mode ticks at the configured
+    /// interval instead. Internal so the test suite can shrink it.
+    /// </summary>
+    internal static TimeSpan IdleRevalidationScanPeriod { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Starts the idle-revalidation timer (code review finding 1): re-checks the
+    /// principal periodically even when no message arrives, and closes the connection on
+    /// revocation / hook failure. Returns <c>null</c> when the hook is unset (no
+    /// revalidation at all — the 1.1.x handshake-only behavior). Tick period: the
+    /// configured <see cref="ISleipnirCore.PrincipalRevalidationInterval"/> in interval
+    /// mode, <see cref="IdleRevalidationScanPeriod"/> in per-message mode. The
+    /// monotonic elapsed gate in <see cref="RevalidatePrincipalAsync"/> still applies —
+    /// a message-triggered run postpones the next hook invocation by its own timestamp,
+    /// so the worst-case revocation detection latency in interval mode is up to ~2× the
+    /// configured interval (documented in <c>SECURITY.md</c>).
+    /// </summary>
+    /// <remarks>
+    /// The loop lives on <paramref name="ct"/> (linked to <c>RequestAborted</c>) — the
+    /// receive loop's <c>finally</c> cancels it before disposing the subscription
+    /// manager. A terminal close issued here also ends the receive loop: the send loop
+    /// performs the close handshake and the pending <c>ReceiveAsync</c> consequently
+    /// completes/aborts.
+    /// </remarks>
+    private Task? StartIdleRevalidationLoopAsync(
+        HttpContext context,
+        SleipnirSubscriptionManager subscriptions,
+        PrincipalGuard guard,
+        CancellationToken ct)
+    {
+        if (_sleipnirCore.RevalidatePrincipal is null)
+            return null;
+
+        var tick = _sleipnirCore.PrincipalRevalidationInterval is { } interval && interval > TimeSpan.Zero
+            ? interval
+            : IdleRevalidationScanPeriod;
+
+        return Task.Run(async () =>
+        {
+            try
+            {
+                using var timer = new PeriodicTimer(tick);
+                while (await timer.WaitForNextTickAsync(ct))
+                {
+                    if (!await RevalidatePrincipalAsync(context, subscriptions, guard))
+                        return; // terminal close issued — the receive loop exits via the socket close
+                }
+            }
+            catch (OperationCanceledException) { /* connection closed/aborted, or host shutdown */ }
+            catch (ObjectDisposedException) { /* socket torn down during the close handshake */ }
+        }, CancellationToken.None);
     }
 
     private async Task ProcessMessageAsync(HttpContext context, WebSocket webSocket, string message, SleipnirSubscriptionManager subscriptions)

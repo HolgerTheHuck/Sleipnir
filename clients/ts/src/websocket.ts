@@ -314,6 +314,15 @@ export class SleipnirWebSocketClient {
   private _subscriptions = new Map<string, ActiveSubscription>();
   private _state: SleipnirConnectionState = SleipnirConnectionState.Disconnected;
   private _closedByClient = false;
+  /**
+   * Connection-level terminal error recorded from an uncorrelated error frame (code-review
+   * finding 2: the server's revalidation/revocation notice on the idle path carries an
+   * empty id and therefore resolves no pending call). Consumed as the close reason by
+   * `onClosed`, so pending calls and subscriptions end with the real code + message
+   * instead of the generic transport error. Cleared when consumed and whenever a new
+   * connection is established (`connectSlow`).
+   */
+  private _terminalUncorrelatedError?: SleipnirError;
   private _disposed = false;
   private _reconnectPromise?: Promise<void>;
   private _reconnectAbort?: AbortController;
@@ -586,6 +595,9 @@ export class SleipnirWebSocketClient {
       !isBrowserWs && token ? { Authorization: `Bearer ${token}` } : undefined;
     const ws = factory(url, { headers });
     this._ws = ws;
+    // A terminal close reason belongs to the connection it rode in on — never carry it
+    // into a fresh socket.
+    this._terminalUncorrelatedError = undefined;
 
     await new Promise<void>((resolve, reject) => {
       let opened = false;
@@ -971,6 +983,22 @@ export class SleipnirWebSocketClient {
 
     const resp = normalizeResponse(parsed as SleipnirResponse);
     const key = resp?.id ?? undefined;
+    // Code-review finding 2: connection-level terminal error frame (no id + code 401/500).
+    // The server's principal-revocation / revalidation-failure notice carries an empty id
+    // whenever no request is in flight to echo (idle path) — it resolves no pending call.
+    // Record it as the close reason: the imminent socket close then surfaces the real
+    // code + message instead of the generic "WebSocket connection closed." transport
+    // error. Never resolves (or fails) other pending calls with it — an uncorrelated
+    // frame must not be misattributed (B3).
+    if (resp && resp.error && !key && (resp.code === 401 || resp.code === 500)) {
+      const message =
+        typeof resp.error.message === "string" && resp.error.message
+          ? resp.error.message
+          : "Connection terminated by the server.";
+      this._terminalUncorrelatedError = new SleipnirError(resp.code, message);
+      this.dropUnmatched(text, key);
+      return;
+    }
     // Subscribe response (a normal SleipnirResponse, correlated by id) — check it
     // before the call-pending, since subscribe keeps its own pending map.
     if (key && this._pendingSubscribes.has(key)) {
@@ -1098,11 +1126,19 @@ export class SleipnirWebSocketClient {
 
   private onClosed(): void {
     this._ws = undefined;
-    this.rejectAllPending(new SleipnirError(0, "WebSocket connection closed."));
+    // Code-review finding 2: a recorded terminal error frame (uncorrelated 401/500,
+    // e.g. the revalidation revocation notice) becomes the close reason — pending calls
+    // and subscriptions end with the real code + message instead of the generic
+    // transport error. Without it the frame was silently discarded.
+    const closeError =
+      this._terminalUncorrelatedError ??
+      new SleipnirError(0, "WebSocket connection closed.");
+    this._terminalUncorrelatedError = undefined;
+    this.rejectAllPending(closeError);
     // Pending subscribes have no subscriptionId yet -> the response will never arrive.
     // Active subscriptions (_subscriptions) survive and are re-subscribed after the
     // reconnect (at-most-once-while-disconnected: gap events lost).
-    this.rejectAllPendingSubscribes(new SleipnirError(0, "WebSocket connection closed."));
+    this.rejectAllPendingSubscribes(closeError);
 
     // Unexpected disconnect (not triggered by close()/dispose()) -> reconnect.
     if (!this._closedByClient && !this._disposed && this._reconnect) {
@@ -1110,7 +1146,7 @@ export class SleipnirWebSocketClient {
     } else {
       // No reconnect will follow: the server-side subscriptions died with the connection — end
       // them (onError + `ended`) instead of leaving them dangling.
-      if (!this._disposed) this.cancelAllSubscriptions(new SleipnirError(0, "WebSocket connection closed."));
+      if (!this._disposed) this.cancelAllSubscriptions(closeError);
       this.setState(SleipnirConnectionState.Disconnected);
     }
   }

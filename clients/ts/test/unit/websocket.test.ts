@@ -754,3 +754,81 @@ describe("SleipnirWebSocketClient — Phase 3 subscribe", () => {
     client.dispose();
   });
 });
+describe("SleipnirWebSocketClient — connection-level terminal error frames (revalidation close)", () => {
+  const TERMINAL_401 = JSON.stringify({
+    code: 401,
+    id: "",
+    error: { code: 401, message: "The session principal is no longer valid." },
+  });
+
+  it("uncorrelated 401 frame (empty id) becomes the close reason — pending calls end with the real error", async () => {
+    const { client, ref } = makeClient({ reconnect: false });
+    const call = client.call({ controller: "C", method: "M", params: [], id: "r1" });
+    const ws = ref.ws!;
+    ws.fireOpen();
+    await vi.waitFor(() => expect(ws.sent.length).toBe(1), { interval: 1, timeout: 1000 });
+
+    // Idle-scan revocation: the 401 frame carries an empty id (no request to echo) and
+    // resolves no pending call; the close then must SURFACE it (code-review finding 2)
+    // instead of dropping it and reporting the generic transport error.
+    ws.fireMessage(TERMINAL_401);
+    ws.fireClose(1008);
+
+    await expect(call).rejects.toMatchObject({
+      code: 401,
+      message: expect.stringContaining("no longer valid"),
+    });
+    client.dispose();
+  });
+
+  it("correlated 401 echo (per-message revocation) resolves its caller with the raw response", async () => {
+    const { client, ref } = makeClient({ reconnect: false });
+    const call = client.call({ controller: "C", method: "M", params: [], id: "r1" });
+    const ws = ref.ws!;
+    ws.fireOpen();
+    await vi.waitFor(() => expect(ws.sent.length).toBe(1), { interval: 1, timeout: 1000 });
+
+    // The id-echoed revocation frame correlates and resolves (raw response, no misattribution).
+    ws.fireMessage(
+      JSON.stringify({
+        code: 401,
+        id: "r1",
+        error: { code: 401, message: "The session principal is no longer valid." },
+      }),
+    );
+    const response = await call;
+    expect(response.code).toBe(401);
+    expect(response.error?.message).toContain("no longer valid");
+
+    // Close afterwards resolves no pending (already gone) — and must not leak the
+    // un-correlated path's error anywhere.
+    ws.fireClose(1008);
+    client.dispose();
+  });
+
+  it("does not carry a recorded terminal reason into the next connection", async () => {
+    const { client, ref } = makeClient({ reconnect: true, reconnectDelays: [1] });
+    const call1 = client.call({ controller: "C", method: "M", params: [], id: "r1" });
+    let ws = ref.ws!;
+    ws.fireOpen();
+    await vi.waitFor(() => expect(ws.sent.length).toBe(1), { interval: 1, timeout: 1000 });
+
+    ws.fireMessage(TERMINAL_401);
+    ws.fireClose(1008);
+    await expect(call1).rejects.toMatchObject({ code: 401 });
+
+    // Reconnect established a fresh socket; the stale 401 reason is gone.
+    await vi.waitFor(() => expect(ref.created).toBe(2), { interval: 1, timeout: 1000 });
+    ws = ref.ws!;
+    ws.fireOpen();
+    const call2 = client.call({ controller: "C", method: "M", params: [], id: "r2" });
+    await vi.waitFor(() => expect(ws.sent.length).toBe(1), { interval: 1, timeout: 1000 });
+    // A close WITHOUT a terminal frame keeps the generic reason (code 0), not the stale 401.
+    ws.fireClose(1000);
+    await expect(call2).rejects.toMatchObject({
+      code: 0,
+      message: expect.stringContaining("closed"),
+    });
+    client.dispose();
+  });
+});

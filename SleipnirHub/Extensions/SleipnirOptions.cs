@@ -171,6 +171,39 @@ namespace SleipnirHub.Extensions
         public int MaximumBatchSize { get; set; } = 0;
 
         /// <summary>
+        /// Opt-in hook for WebSocket principal revalidation (default <c>null</c> = off —
+        /// the 1.1.x behavior where a WebSocket connection is authenticated once at the
+        /// handshake). A WebSocket connection is one long-lived request: the host's
+        /// authentication middleware runs only at the upgrade, so a token revoked, a
+        /// session deleted or an admin role downgraded afterwards keeps working on the
+        /// open connection until the client reconnects. With this hook set, the WebSocket
+        /// middleware re-checks the principal <b>before every dispatched message</b> —
+        /// or, when <see cref="PrincipalRevalidationInterval"/> is set, after the
+        /// interval has elapsed since the last run (interval start is the handshake).
+        /// Contract: return the principal to keep (typically <c>context.User</c> or a
+        /// freshly resolved one — a returned principal <b>replaces</b>
+        /// <c>HttpContext.User</c> for the rest of the connection, so a downgraded role
+        /// takes effect on the next message); return <c>null</c> to revoke — the
+        /// connection receives an uncorrelated 401 error frame and is closed
+        /// (WebSocket close 1008 PolicyViolation). An exception in the hook fails closed
+        /// the same way (500 error frame + close). The hook runs on the connection's
+        /// receive loop thread, between messages — never concurrently with a dispatch.
+        /// REST/SSE re-run the host authentication per request and need no revalidation.
+        /// See <c>SECURITY.md</c>.
+        /// </summary>
+        public Func<Microsoft.AspNetCore.Http.HttpContext, Task<System.Security.Claims.ClaimsPrincipal?>>? RevalidatePrincipal { get; set; }
+
+        /// <summary>
+        /// Interval for <see cref="RevalidatePrincipal"/> (default <c>null</c> =
+        /// revalidate before every dispatched message; a value ≤ zero is treated the
+        /// same). A positive value revalidates at most once per interval — cheaper for
+        /// hot connections, at the cost of a revocation window up to the interval length
+        /// (the hook then re-runs on the first message arriving after the interval has
+        /// elapsed since the last run or the handshake). See <c>SECURITY.md</c>.
+        /// </summary>
+        public TimeSpan? PrincipalRevalidationInterval { get; set; }
+
+        /// <summary>
         /// Maximum length of a client-controlled JsonPath in a
         /// <c>dependencyMapping</c> (default 256, 0 = unlimited). The client
         /// chooses the path and (via the provider choice) the JSON it is evaluated

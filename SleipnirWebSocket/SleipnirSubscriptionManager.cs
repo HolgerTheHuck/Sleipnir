@@ -222,6 +222,11 @@ internal sealed class SleipnirSubscriptionManager : IAsyncDisposable
                 }
             }
             catch (OperationCanceledException) { /* Dispose/disconnect */ }
+            catch (ChannelClosedException)
+            {
+                // TS-206: the terminal revalidation close (or DisposeAsync) completed the
+                // send channel — event frames may not follow it. Expected, not an error.
+            }
             catch (Exception ex) { _logger?.LogError(ex, "Durable pump task failed for subscription {SubscriptionId}", tap.SubscriptionId); }
         }, _disposeCts.Token);
     }
@@ -273,6 +278,11 @@ internal sealed class SleipnirSubscriptionManager : IAsyncDisposable
                 }
             }
             catch (OperationCanceledException) { /* Dispose */ }
+            catch (ChannelClosedException)
+            {
+                // TS-206: the terminal revalidation close (or DisposeAsync) completed the
+                // send channel — event frames may not follow it. Expected, not an error.
+            }
             catch (Exception ex) { _logger?.LogError(ex, "Pump task failed for subscription {SubscriptionId}", subscriptionId); }
         }, _disposeCts.Token);
 
@@ -315,7 +325,52 @@ internal sealed class SleipnirSubscriptionManager : IAsyncDisposable
     /// </summary>
     public async ValueTask EnqueueSendAsync(string json, CancellationToken ct = default)
     {
-        await _sendChannel.Writer.WriteAsync(json, ct);
+        try
+        {
+            await _sendChannel.Writer.WriteAsync(json, ct);
+        }
+        catch (ChannelClosedException)
+        {
+            // TS-206: the terminal revalidation close (or DisposeAsync) completed the
+            // channel while a dispatch of the other site was still writing — the frame
+            // after the close handshake is undeliverable by definition; swallow instead
+            // of surfacing an exception into the receive loop's catch-all.
+        }
+    }
+
+    // Post-drain close request (FlushAndCloseAsync — TS-206 revalidation close): the
+    // send loop closes the socket only AFTER the queue is fully flushed, so a trailing
+    // error frame deterministically precedes the close frame and can no longer be
+    // swallowed by an immediate DisposeAsync.
+    // Code-review finding 6: the terminal frame itself must NOT ride the send queue —
+    // with BoundedChannelFullMode.DropOldest and active event pumps still writing while
+    // the queue is saturated, enough concurrent event writes can evict the just-enqueued
+    // terminal 401/500 frame before TryComplete takes effect. It is carried here, in
+    // reserved send-loop state, and written directly after the drain and before the
+    // close; no event frame can follow it (pump writes fail with ChannelClosedException
+    // once the writer is completed).
+    private (string TerminalFrame, WebSocketCloseStatus Status, string Reason, TaskCompletionSource Done)? _postDrainClose;
+
+    /// <summary>
+    /// Closes the connection deterministically <b>after</b> every frame queued so far has
+    /// been flushed to the wire, delivering the uncorrelated terminal frame (code review
+    /// finding 6 — e.g. the 401 revocation notice) <b>before</b> the close frame. The
+    /// terminal frame does not travel through the bounded droppable event queue; it is
+    /// reserved in send-loop state and written directly between the drain and the close
+    /// handshake. Completing the channel first stops event ingress: pump writes fail with
+    /// <see cref="ChannelClosedException"/>, guaranteeing no event frame is emitted after
+    /// the terminal frame. This call returns only when the terminal frame and the close
+    /// frame are done (bounded by a 2s fallback — cleanup then proceeds via
+    /// <see cref="DisposeAsync"/>).
+    /// </summary>
+    public async ValueTask FlushAndCloseAsync(string terminalFrame, WebSocketCloseStatus closeStatus, string closeReason, CancellationToken ct = default)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _postDrainClose = (terminalFrame, closeStatus, closeReason, done);
+        _sendChannel.Writer.TryComplete(); // completed reader → the loop drains, then sends the terminal frame, then closes
+        try { await done.Task.WaitAsync(TimeSpan.FromSeconds(2), ct); }
+        catch (TimeoutException) { /* fall through — DisposeAsync cleans up */ }
+        catch (OperationCanceledException) { /* host shutting down / client aborted */ }
     }
 
     private async Task SendLoopAsync(CancellationToken ct)
@@ -333,6 +388,35 @@ internal sealed class SleipnirSubscriptionManager : IAsyncDisposable
         }
         catch (OperationCanceledException) { /* Dispose */ }
         catch (Exception ex) { _logger?.LogError(ex, "Send loop failed"); }
+        finally
+        {
+            // Queue fully drained (completed writer) — honor a post-drain close request.
+            // The terminal frame is sent from the reserved state, never via the droppable
+            // queue (code-review finding 6), so it cannot be evicted by concurrent event
+            // traffic and no event frame can follow it.
+            var close = _postDrainClose;
+            if (close != null)
+            {
+                if (_webSocket.State == WebSocketState.Open)
+                {
+                    if (!string.IsNullOrEmpty(close.Value.TerminalFrame))
+                    {
+                        try
+                        {
+                            var terminalBytes = System.Text.Encoding.UTF8.GetBytes(close.Value.TerminalFrame);
+                            using var terminalCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                            await _webSocket.SendAsync(new ArraySegment<byte>(terminalBytes),
+                                WebSocketMessageType.Text, endOfMessage: true, terminalCts.Token);
+                        }
+                        catch { /* the client may already be gone */ }
+                    }
+
+                    try { await _webSocket.CloseAsync(close.Value.Status, close.Value.Reason, ct); }
+                    catch { /* the client may already be gone */ }
+                }
+                close.Value.Done.TrySetResult();
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()

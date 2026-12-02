@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using SleipnirCommon.Models;
+using SleipnirCommon.Exceptions;
 
 namespace SleipnirClient.Sleipnir;
 
@@ -50,6 +51,17 @@ public class SleipnirWebSocketClient : SleipnirClientBase, ISleipnirClient, IAsy
     private readonly ConcurrentDictionary<string, ISleipnirSubscriptionHandler> _subscriptions = new();
     private readonly ConcurrentDictionary<string, SubscribeRequestRecord> _subscribeRequests = new();
     private readonly ILogger<SleipnirWebSocketClient>? _logger;
+
+    /// <summary>
+    /// Code-review finding 2: connection-level terminal error recorded from an
+    /// uncorrelated error frame (empty id + SleipnirError 401/500 — the server's
+    /// principal-revocation / revalidation-failure notice on the idle path, where no
+    /// request is in flight to echo). Consumed as the close reason at the end of the
+    /// read loop, so pending callers end with the real code + message instead of the
+    /// generic "WebSocket connection closed." transport error. Cleared when consumed and
+    /// whenever a fresh reader starts (<see cref="StartReader"/>).
+    /// </summary>
+    private volatile SleipnirException? _connectionTerminalError;
 
     private readonly Func<ClientWebSocket>? _socketFactory;
     private readonly bool _autoReconnect;
@@ -396,7 +408,8 @@ public class SleipnirWebSocketClient : SleipnirClientBase, ISleipnirClient, IAsy
     private async Task ReadLoopAsync(CancellationToken ct)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(1024 * 4);
-        Exception? terminalError = null;
+        bool serverClosed = false;
+        Exception? transportException = null;
 
         try
         {
@@ -414,7 +427,7 @@ public class SleipnirWebSocketClient : SleipnirClientBase, ISleipnirClient, IAsy
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
                         await _webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Ack", CancellationToken.None);
-                        terminalError = new WebSocketException("WebSocket connection closed by server.");
+                        serverClosed = true;
                         break;
                     }
 
@@ -425,7 +438,7 @@ public class SleipnirWebSocketClient : SleipnirClientBase, ISleipnirClient, IAsy
                 }
                 while (!result.EndOfMessage);
 
-                if (terminalError != null)
+                if (serverClosed)
                     break;
 
                 if (messageBuffer.Length == 0)
@@ -446,15 +459,36 @@ public class SleipnirWebSocketClient : SleipnirClientBase, ISleipnirClient, IAsy
         }
         catch (Exception ex)
         {
-            terminalError = ex;
+            transportException = ex;
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
-        // Reject all pending calls (SignalR mirror: in-flight throws on drop).
-        CancelAllPending(terminalError ?? new WebSocketException("WebSocket connection closed."));
+        // Reject all pending calls (SignalR mirror: in-flight throws on drop). Precedence
+        // (code-review finding 2): a real transport exception wins; otherwise a terminal
+        // error frame recorded just before a SERVER-initiated close wins — the caller sees
+        // the real 401/500 code + message instead of the generic websocket exception; the
+        // generic messages remain the fallback, matching the pre-fix behavior.
+        Exception? frameTerminalError = _connectionTerminalError;
+        Exception closeError;
+        if (transportException != null)
+        {
+            closeError = transportException;
+        }
+        else if (frameTerminalError != null)
+        {
+            closeError = frameTerminalError;
+        }
+        else
+        {
+            closeError = serverClosed
+                ? new WebSocketException("WebSocket connection closed by server.")
+                : new WebSocketException("WebSocket connection closed.");
+        }
+        CancelAllPending(closeError);
+        _connectionTerminalError = null;
 
         // Unexpected termination (not dispose) → background reconnect.
         StartReconnect();
@@ -477,6 +511,24 @@ public class SleipnirWebSocketClient : SleipnirClientBase, ISleipnirClient, IAsy
         try
         {
             var (result, responseId) = ParseMessage(messageBytes);
+
+            // Code-review finding 2: a connection-level terminal error frame (empty id +
+            // SleipnirError 401/500) resolves no pending call — it is the server's
+            // revocation / revalidation-failure notice on the idle path. Record it as the
+            // close reason instead of dropping it into the unmatched-log: the imminent
+            // close then surfaces the real code + message to whichever calls are still
+            // pending. Never misattributed to in-flight calls with a real id (B3).
+            if (result is SleipnirResponse single
+                && single.Error != null
+                && string.IsNullOrEmpty(single.Id)
+                && (single.Code == 401 || single.Code == 500))
+            {
+                _connectionTerminalError = new SleipnirException(single.Error);
+                _logger?.LogWarning(
+                    "Received connection-level terminal WebSocket error (code={Code}, message={Message}).",
+                    single.Code, single.Error.Message);
+                return;
+            }
 
             if (responseId != null && _pendingRequests.TryGetValue(responseId, out var holder))
             {
@@ -542,6 +594,9 @@ public class SleipnirWebSocketClient : SleipnirClientBase, ISleipnirClient, IAsy
         // Clean up the previous reader (on reconnect it has already ended anyway).
         var oldCts = _readerCts;
         _readerCts = new CancellationTokenSource();
+        // A terminal error reason belongs to the connection it rode in on — a fresh
+        // reader must not inherit it.
+        _connectionTerminalError = null;
         _readerTask = Task.Run(() => ReadLoopAsync(_readerCts.Token), CancellationToken.None);
         if (oldCts != null)
         {

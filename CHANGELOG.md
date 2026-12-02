@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] — 2026-12-02
+
+Both channels — NuGet lockstep and npm (`sleipnir-client`, `sleipnir-codegen`) at 1.11.0. The
+headline feature: opt-in WebSocket **principal revalidation** (TS-206) — a live connection stops
+being a revocation blind spot. The release carries the full code-review remediation of the
+feature (7 findings): idle-connection revocation enforcement, monotonic revalidation timing,
+reliable terminal-frame delivery, client-side surfacing of revocation frames, and a
+publicly compatible `ISleipnirCore` API surface (default interface implementations).
+
+### Added
+
+- **WebSocket principal revalidation** (`SleipnirOptions.RevalidatePrincipal`, opt-in, with
+  `PrincipalRevalidationInterval`) — a WebSocket connection is authenticated once at the
+  handshake; a token revoked or a role downgraded afterwards keeps working on the open
+  connection until the client reconnects. With the hook set, the middleware re-checks the
+  principal per dispatched message (or on the interval), **plus on a per-connection idle
+  timer** so a connection that stops sending is still revoked and closed (per-message mode:
+  30 s scan; interval mode: ticks at the interval, revocation detection latency up to ~2× the
+  interval). Contract: `null` → 401 frame + close 1008 (fail-closed; a throwing hook → 500
+  frame + close); a returned principal **replaces** `HttpContext.User` for the rest of the
+  connection. Elapsed-time measurement is monotonic (`Stopwatch`) — a backward system-clock
+  step cannot silently extend the revocation window. The two new `ISleipnirCore` members ship
+  as default interface implementations (default `null` = off), so external implementations
+  stay source and binary compatible. Demo app (`Sleipnir`) shows the flow with a revocation
+  endpoint. Normative contract: `SECURITY.md`, integration tests:
+  `SleipnirTests/Integration/PrincipalRevalidationTests.cs`.
+
+### Fixed
+
+- **Terminal revocation frames can no longer be evicted (WebSocket)** — the 401/500 revalidation
+  notice travels in the send loop's reserved post-drain state instead of the bounded
+  `DropOldest` event queue: under a saturated queue, event pumps could evict the just-enqueued
+  terminal frame before the close, and the connection closed with status 1008 without the
+  promised notice. The frame is now delivered exactly once after the queue drain and before
+  the close handshake; no event frame can follow it (test:
+  `SleipnirSubscriptionManagerTerminalFrameTests` with concurrent flood writers).
+- **Bundled clients surface the uncorrelated revocation frame (TS + C# clients)** — per-message
+  revalidation echoes the correlation id of the message that triggered it, so an in-flight call
+  resolves its `401`/`500` directly. On the idle path no id exists: the frame was previously
+  unmatched (empty id) and silently dropped, surfacing only "connection closed". Both clients
+  now record it as the pending **close reason** — pending calls and subscriptions end with the
+  real code + message instead of the generic transport error — and never leak the reason into
+  a later connection (TS: `websocket.test.ts`; C#:
+  `SleipnirWebSocketClientTerminalFrameTests`).
+- **Demo revocation endpoint binds its documented JSON body** — `POST /demo/revoke` with
+  `{"revoked": true}` rejected with 400 before (Minimal APIs infer bare `bool` parameters from
+  the query string, never the JSON body). The endpoint now binds a `DemoRevokeRequest` DTO.
+  Regression: `DemoRevalidationEndpointTests`.
+
 ## [1.10.2] — 2026-11-28
 
 ### Fixed

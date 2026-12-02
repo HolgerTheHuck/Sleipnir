@@ -19,7 +19,7 @@ OTel pipeline.
 ## Install
 
 ```xml
-<PackageReference Include="Sleipnir.Telemetry" Version="1.10.2" />
+<PackageReference Include="Sleipnir.Telemetry" Version="1.11.0" />
 ```
 
 Targets `net8.0`. Depends on `Sleipnir.Core`. The instrumentation itself lives in the

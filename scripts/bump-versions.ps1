@@ -55,8 +55,9 @@ $tgzPin = @{
     Replace = "`${1}$NpmVersion`${2}"
 }
 # Central version stamp: Directory.Build.props carries the assembly/package <Version> for
-# all 14 packable projects. Missing from this list once, it drifted (published 1.4.3
-# assemblies stamped 1.4.2 — audit F2); this rule is the root-cause fix.
+# all packable projects (14 runtime/tool packages + the Sleipnir.Templates template package).
+# Missing from this list once, it drifted (published 1.4.3 assemblies stamped 1.4.2 — audit F2);
+# this rule is the root-cause fix.
 $propsPin = @{
     Pattern = '(<Version>)\d+\.\d+\.\d+(</Version>)'
     Replace = "`${1}$Version`${2}"
@@ -105,7 +106,9 @@ foreach ($pkg in $packageDirs) {
     if (Test-Path $p) { Add-Target $p $docRules }
 }
 
-# 4. The central version stamp itself.
+# 4. The central version stamp itself. This is also the template package's PackageVersion
+# (templates/Sleipnir.Templates no longer pins one of its own), so the bump reaches every
+# packable project including the `dotnet new` template package.
 $props = Join-Path $repoRoot 'Directory.Build.props'
 if (Test-Path $props) { Add-Target $props @($propsPin) }
 

@@ -2,7 +2,9 @@
 
   <PropertyGroup>
     <PackageType>Template</PackageType>
-    <PackageVersion>1.0.0</PackageVersion>
+    <!-- PackageVersion is inherited from the central <Version> in Directory.Build.props, so the
+     template package always rides the same NuGet lockstep release (it was shipped at a hardcoded
+     1.0.0 for years and never published; see scripts/bump-versions.ps1). -->
     <PackageId>Sleipnir.Templates</PackageId>
     <Title>Sleipnir Templates</Title>
     <Authors>Sleipnir</Authors>
@@ -13,6 +15,9 @@
     <IncludeBuildOutput>false</IncludeBuildOutput>
     <NoDefaultExcludes>true</NoDefaultExcludes>
     <NoPackageAnalysis>true</NoPackageAnalysis>
+    <!-- Template packages have no symbols; without this the symbol-package pass fails with
+     NU5017 ("cannot create a package without dependencies and content") and pack exits non-zero. -->
+    <IncludeSymbols>false</IncludeSymbols>
     <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>

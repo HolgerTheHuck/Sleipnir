@@ -239,6 +239,10 @@ jobs:
           # Typed LINQ client pair: runtime Dep<T>/SleipnirQuery<T> façade + the sleipnir-linq dotnet tool that generates contracts.
           dotnet pack Sleipnir.Client.Linq/Sleipnir.Client.Linq.csproj --configuration Release -p:PackageVersion=${{ steps.ver.outputs.VERSION }}
           dotnet pack Sleipnir.Client.Linq.Codegen/Sleipnir.Client.Linq.Codegen.csproj --configuration Release -p:PackageVersion=${{ steps.ver.outputs.VERSION }}
+          # `dotnet new` template package (sleipnir-server / sleipnir-server-spa). Template packages
+          # carry no symbols, so no snupkg is produced for it. Its PackageVersion is inherited from
+          # Directory.Build.props normally; the explicit stamp here matches the rest of the lockstep.
+          dotnet pack templates/Sleipnir.Templates/Sleipnir.Templates.csproj --configuration Release -p:PackageVersion=${{ steps.ver.outputs.VERSION }}
 
       - name: Publish to NuGet
         run: dotnet nuget push "**/*.nupkg" --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
